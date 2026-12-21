@@ -29,7 +29,23 @@ import { buildAggregationPlan } from './lib/aggregate.js';
 import { formatSerial, voidReceipt, exportRegisterCsv } from './lib/numbering.js';
 import { buildReceiptModel } from './lib/receipt-model.js';
 import { renderSingleReceiptPdf } from './pdf/layout.js';
-import { executeGenerationRun } from './lib/generate-run.js';
+import { executeGenerationRun, createRunGate } from './lib/generate-run.js';
+import { compareRowsWithRegister, splitRowsForRun, normalizeNameForCompare, listSerials } from './lib/issued-check.js';
+import {
+  buildBackupJson,
+  backupFileName,
+  parseBackupJson,
+  planRestore,
+  applyRestore,
+  markProfileImported,
+  getLastSerialQuestion,
+  lastSerialQuestionIsOpen,
+  isOtherOrganization,
+  parseLastSerialAnswer,
+  answerLastSerialQuestion,
+  getStorageAnswer,
+  askToKeepStorageOnce,
+} from './lib/backup.js';
 import {
   renderSupportedPlanCard,
   renderSupportedPrompt,
@@ -38,6 +54,8 @@ import {
 } from './lib/supported-plan.js';
 
 const db = createAlmsyDb();
+// One generation run at a time in this window: a second tap on Generate while a run is going does nothing.
+const runGate = createRunGate();
 
 const state = {
   step: 'profile',
@@ -60,8 +78,15 @@ const state = {
   isGenerating: false,
   lastRunResult: null,
   lastIssuedSignature: null,
+  // Rows that already have a receipt in the register, but that the treasurer confirmed are a
+  // different gift (D17 1b). Emptied by a new import and after every run.
+  includeAlreadyReceipted: new Set(),
   generateFeedback: null,
   registerEntries: [],
+  // Backup and restore (D17 1c). `restore` holds a backup file that was chosen and not yet applied.
+  restore: null,
+  lastSerialQuestion: null,
+  storageAnswer: null,
   // Supported plan: gentle prompt after a batch export (until closed once; remembered in IndexedDB settings)
   supportedPrompt: false,
 };
@@ -74,13 +99,15 @@ function escapeHtml(val) {
     .replace(/"/g, '&quot;');
 }
 
-function buildRowsSignature(rows, mode) {
+function buildRowsSignature(rows, mode, includeIds = []) {
   return (
     String(mode || 'per-gift') +
     '|' +
     (rows || [])
       .map((r) => [r.id, r.fullName, r.date, r.amount, r.forceManualReview ? 'M' : ''].join('~'))
-      .join('\n')
+      .join('\n') +
+    '|' +
+    [...includeIds].sort().join('~')
   );
 }
 
@@ -101,6 +128,28 @@ async function refreshRegisterState() {
   state.orgProfile = await db.getOrgProfile();
   state.highestSequence = await db.getHighestSequence(state.orgProfile.receiptPrefix);
   state.registerEntries = await db.getAllRegisterEntries();
+  state.lastSerialQuestion = await getLastSerialQuestion(db);
+  state.storageAnswer = await getStorageAnswer(db);
+}
+
+function formatDateTimeForScreen(iso) {
+  const text = String(iso || '');
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text) ? `${text.slice(0, 10)} ${text.slice(11, 16)} UTC` : 'date not in the file';
+}
+
+function storageAnswerText(answer) {
+  if (!answer) return '';
+  return answer.granted
+    ? "This browser agreed to keep Almsy's data on this device. Keep the backup file all the same."
+    : "This browser did not promise to keep Almsy's data: it may clear it if the site is not opened for a while. The backup file is your copy.";
+}
+
+async function downloadBackupFile() {
+  const profile = await db.getOrgProfile();
+  const entries = await db.getAllRegisterEntries();
+  const now = new Date();
+  triggerDownload(buildBackupJson({ orgProfile: profile, registerEntries: entries, now }), backupFileName(profile, now), 'application/json');
+  return entries.length;
 }
 
 async function init() {
@@ -687,9 +736,15 @@ function wireProfileEvents(root) {
           const imported = importOrgProfileJson(String(reader.result || ''));
           state.orgProfile = await db.saveOrgProfile(imported);
           state.highestSequence = await db.getHighestSequence(state.orgProfile.receiptPrefix);
+          // No register on this computer: before the first run Almsy asks for the last serial
+          // number that was used, so the numbering does not start again (D17 1c).
+          const question = await markProfileImported(db);
+          state.lastSerialQuestion = await getLastSerialQuestion(db);
           state.profileFeedback = {
             type: 'success',
-            message: 'Organization profile imported and saved locally.',
+            message: question
+              ? 'Organization profile imported and saved locally. This computer has no receipt register yet: before the first run, Step 4 asks for the last receipt number your organization used.'
+              : 'Organization profile imported and saved locally.',
           };
         } catch (err) {
           state.profileFeedback = {
@@ -928,6 +983,7 @@ async function ingestParsedSheet(fileName, headers, rows) {
   findState.review = '';
   state.annualMergeConfirmed = false;
   state.lastRunResult = null;
+  state.includeAlreadyReceipted = new Set();
   state.importFeedback = {
     type: 'success',
     message: `Loaded "${fileName}" (${rows.length} donor rows) and auto-mapped columns.`,
@@ -1497,7 +1553,19 @@ function renderGenerateScreen(root) {
   const profileCheck = validateOrgProfile(p);
   const taxYear = p?.taxYear || 2026;
   const valResult = validateRows(state.mappedRows || [], { taxYear });
-  const aggPlan = buildAggregationPlan(valResult.validRows, {
+
+  // Compare the gifts with the register (D17 1b): a gift that already has an ISSUED receipt is left
+  // out of the run, unless the treasurer confirmed for that row that it is a different gift.
+  const issuedCheck = compareRowsWithRegister(valResult.validRows, state.registerEntries || []);
+  for (const id of [...state.includeAlreadyReceipted]) {
+    if (!issuedCheck.flaggedRowIds.has(id)) state.includeAlreadyReceipted.delete(id);
+  }
+  const split = splitRowsForRun(valResult.validRows, issuedCheck, state.includeAlreadyReceipted);
+  // Gifts that this window receipted a moment ago are on the "run complete" card, not in the list.
+  const lastRunSerials = new Set((state.lastRunResult?.assignedReceipts || []).map((r) => r.serialNumber));
+  const flaggedToShow = issuedCheck.flagged.filter((f) => !f.serials.some((sn) => lastRunSerials.has(sn)));
+
+  const aggPlan = buildAggregationPlan(split.rowsToIssue, {
     mode: p?.aggregationMode || 'per-gift',
     taxYear,
   });
@@ -1505,15 +1573,18 @@ function renderGenerateScreen(root) {
   const needsMergeConfirm = aggPlan.requiresMergeConfirmation && !state.annualMergeConfirmed;
   // Guard against issuing the same gifts twice: the exact row set that produced the last run
   // cannot be generated again until the rows change or a new file is imported.
-  const rowsSignature = buildRowsSignature(state.mappedRows, p?.aggregationMode);
+  const rowsSignature = buildRowsSignature(state.mappedRows, p?.aggregationMode, state.includeAlreadyReceipted);
   const alreadyIssued =
     Boolean(state.lastRunResult) && state.lastIssuedSignature === rowsSignature;
+  // The profile came from a file and there is no register here: ask for the last number used first.
+  const lastSerialOpen = lastSerialQuestionIsOpen(state.lastSerialQuestion, state.registerEntries || [], p.receiptPrefix);
   const canGenerate =
     profileCheck.ok &&
     valResult.counts.errors === 0 &&
     aggPlan.receiptItems.length > 0 &&
     !needsMergeConfirm &&
     !alreadyIssued &&
+    !lastSerialOpen &&
     !state.isGenerating;
 
   const startSeq = Math.max(Number(p.nextSequence) || 1, state.highestSequence + 1);
@@ -1580,9 +1651,42 @@ function renderGenerateScreen(root) {
       ${
         alreadyIssued
           ? `<div class="callout callout-success">
-              <strong>These ${aggPlan.receiptItems.length} receipts were already issued</strong> in run ${escapeHtml(
+              <strong>These ${state.lastRunResult.receiptCount} receipts were already issued</strong> in run ${escapeHtml(
                 state.lastRunResult.runId
               )}. Download them below. To issue more receipts, import a new spreadsheet in Step 2; to re-print one, use the PDF button in the register.
+            </div>`
+          : ''
+      }
+
+      ${renderAlreadyReceiptedCallout({ issuedCheck, flaggedToShow, split, aggPlan, taxYear })}
+      ${
+        lastSerialOpen
+          ? `<div class="callout callout-warn" id="last-serial-question">
+              ${
+                state.lastSerialQuestion.afterRestore
+                  ? `<strong>Were receipts issued after this backup was saved?</strong>
+              The backup was saved on ${escapeHtml(formatDateTimeForScreen(state.lastSerialQuestion.backupSavedAt))}. Almsy cannot see receipts that were issued later. If there are any with the prefix <code>${escapeHtml(
+                p.receiptPrefix
+              )}</code>, type the number of the last one, and numbering continues after it. A number that donors already hold is then never given out again.`
+                  : `<strong>Has your organization issued receipts before?</strong>
+              This profile came from a file and this computer has no receipts with the prefix <code>${escapeHtml(
+                p.receiptPrefix
+              )}</code>, so Almsy cannot see which numbers were already used. If receipts with this prefix were issued before, type the number of the last one, and numbering continues after it. A number that donors already hold is then never given out again.`
+              }
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px;">
+                <input type="text" id="inp-last-serial" inputmode="numeric" autocomplete="off" placeholder="e.g. 140 or ${escapeHtml(
+                  formatSerial(p.receiptPrefix || 'ALM-2026-', 140, p.sequencePadding || 5)
+                )}" style="max-width:260px;" />
+                <button type="button" class="btn btn-primary" id="btn-last-serial-save">Continue after this number</button>
+                <button type="button" class="btn" id="btn-last-serial-none">${
+                  state.lastSerialQuestion.afterRestore ? 'None were issued after the backup' : 'No receipts were issued before'
+                }</button>
+              </div>
+              ${
+                state.lastSerialQuestion.afterRestore
+                  ? ''
+                  : '<div class="hint" style="margin-top:8px;">If you have a backup file from Almsy, use "Restore from a backup file" below instead: it brings the register back.</div>'
+              }
             </div>`
           : ''
       }
@@ -1646,6 +1750,13 @@ function renderGenerateScreen(root) {
                 </button>
               </div>
             </div>
+            <div class="callout" id="backup-offer" style="margin-top:12px;">
+              <strong>Now save a backup file.</strong> The receipt register lives only in this browser. The backup file holds your profile and the whole register, and it is what brings them back if this browser's storage is cleared or you move to another computer. Keep it outside this browser, for example on a USB stick or your organization's shared drive.
+              <div style="margin-top:8px;">
+                <button type="button" class="btn btn-success" id="btn-dl-backup-after-run">⬇ Download backup file</button>
+              </div>
+              <div class="hint" style="margin-top:8px;" id="storage-answer">${escapeHtml(storageAnswerText(state.storageAnswer))}</div>
+            </div>
             ${state.supportedPrompt ? renderSupportedPrompt() : ''}
           </div>`
         : ''
@@ -1666,8 +1777,15 @@ function renderGenerateScreen(root) {
               ? `<button type="button" class="btn" id="btn-export-full-register">⬇ Download Register CSV (${sortedRegister.length})</button>`
               : ''
           }
+          <button type="button" class="btn" id="btn-dl-backup">⬇ Download backup file</button>
+          <label class="btn" style="cursor:pointer;">
+            Restore from a backup file
+            <input type="file" id="file-restore-backup" accept="application/json,.json" style="display:none;" />
+          </label>
         </div>
       </div>
+
+      ${renderRestorePanel()}
 
       ${
         sortedRegister.length === 0
@@ -1742,10 +1860,230 @@ function renderGenerateScreen(root) {
     </div>
   `;
 
-  wireGenerateEvents(root);
+  wireGenerateEvents(root, { issuedCheck, split });
 }
 
-function wireGenerateEvents(root) {
+/**
+ * The question before a restore (D17 1c): what is on this computer, what is in the file, and what
+ * the restore will do. Nothing is changed until "Restore" is pressed.
+ */
+function renderRestorePanel() {
+  const r = state.restore;
+  if (!r) return '';
+  if (r.error) {
+    return `<div class="callout callout-warn" id="restore-panel">
+      <strong>${escapeHtml(r.fileName)} was not restored.</strong> ${escapeHtml(r.error)}
+      <div style="margin-top:8px;"><button type="button" class="btn" id="btn-restore-cancel">Close</button></div>
+    </div>`;
+  }
+  const plan = planRestore({
+    currentProfile: state.orgProfile,
+    currentEntries: state.registerEntries || [],
+    backup: r.backup,
+    replaceProfile: r.replaceProfile,
+  });
+  const side = (label, sum, extra = '') => `
+    <div class="rp-box">
+      <div class="rp-label">${label}</div>
+      <div class="rp-val">${sum.receiptCount} receipt${sum.receiptCount === 1 ? '' : 's'}${
+        sum.receiptCount > 0 ? ` (${escapeHtml(sum.firstSerial)} to ${escapeHtml(sum.lastSerial)})` : ''
+      }</div>
+      <div class="rp-org-meta">${sum.voidCount > 0 ? `${sum.voidCount} of them VOID · ` : ''}Next number: ${escapeHtml(sum.nextSequence)}</div>
+      <div class="rp-org-meta">Organization: ${escapeHtml(sum.organization || 'none yet')}${
+        sum.prefix ? ` · prefix ${escapeHtml(sum.prefix)}` : ''
+      }</div>
+      ${extra}
+    </div>`;
+
+  let profileLine = '';
+  if (!plan.fileHasProfile) {
+    profileLine = 'The file holds no organization profile. The profile on this computer stays as it is.';
+  } else if (plan.profileBlankHere) {
+    profileLine = `This computer has no organization profile yet, so the one in the file (${escapeHtml(plan.inFile.organization)}) will be used.`;
+  } else {
+    profileLine = `<label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+        <input type="checkbox" id="chk-restore-profile" ${r.replaceProfile ? 'checked' : ''} />
+        Also replace the organization profile on this computer (${escapeHtml(plan.onThisComputer.organization)}) with the one in the file (${escapeHtml(
+          plan.inFile.organization
+        )})
+      </label>
+      <span class="hint">Not ticked: the profile on this computer stays as it is.</span>`;
+  }
+
+  return `
+    <div class="callout ${plan.ok ? '' : 'callout-warn'}" id="restore-panel">
+      <strong>Restore from ${escapeHtml(r.fileName)}?</strong> Nothing has been changed yet.
+      <div class="rp-grid" style="margin-top:10px;">
+        ${side('On this computer now', plan.onThisComputer)}
+        ${side('In the backup file', plan.inFile, `<div class="rp-org-meta">Saved: ${escapeHtml(formatDateTimeForScreen(plan.inFile.exportedAt))}</div>`)}
+      </div>
+      ${
+        plan.ok
+          ? `<div style="margin-top:10px;">
+              <strong>A restore will add ${plan.toAdd.length} receipt${plan.toAdd.length === 1 ? '' : 's'}</strong> that ${
+                plan.toAdd.length === 1 ? 'is' : 'are'
+              } not on this computer.
+              ${plan.alreadyHere > 0 ? `${plan.alreadyHere} receipt${plan.alreadyHere === 1 ? ' is' : 's are'} already here and stay${plan.alreadyHere === 1 ? 's' : ''} exactly as ${plan.alreadyHere === 1 ? 'it is' : 'they are'}.` : ''}
+              No receipt on this computer is removed or changed. The next receipt number will be <strong>${plan.nextSequenceAfter}</strong>, never lower than it is now.
+              ${
+                plan.statusDiffers.length > 0
+                  ? `<div class="hint" style="margin-top:6px;">ISSUED on one side and VOID on the other, left as ${plan.statusDiffers.length === 1 ? 'it is' : 'they are'} on this computer: ${escapeHtml(
+                      listSerials(plan.statusDiffers)
+                    )}.</div>`
+                  : ''
+              }
+              ${
+                plan.otherOrganization
+                  ? `<div style="margin-top:8px;" id="restore-other-org"><strong>This backup belongs to another organization</strong> (${escapeHtml(
+                      plan.inFile.organization
+                    )}; this computer is set up for ${escapeHtml(
+                      plan.onThisComputer.organization
+                    )}). Its receipts cannot be taken out of this register again.</div>`
+                  : ''
+              }
+              <div style="margin-top:8px;">${profileLine}</div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+                <button type="button" class="btn btn-primary" id="btn-restore-apply" ${plan.changesSomething ? '' : 'disabled'}>
+                  ${plan.changesSomething ? `Restore ${plan.toAdd.length} receipt${plan.toAdd.length === 1 ? '' : 's'}` : 'Nothing to restore: it is all here already'}
+                </button>
+                <button type="button" class="btn" id="btn-restore-cancel">Cancel</button>
+              </div>
+            </div>`
+          : `<div style="margin-top:10px;">
+              <strong>This file cannot be restored here.</strong> ${plan.conflicts.length} serial number${
+                plan.conflicts.length === 1 ? '' : 's'
+              } already exist${plan.conflicts.length === 1 ? 's' : ''} on this computer with different details (another donor, amount or date): <code>${escapeHtml(
+                listSerials(plan.conflicts.map((c) => c.serialNumber), 8)
+              )}</code>. Almsy never changes a receipt that is in the register, so nothing will be restored. If the receipts on this computer were only a try-out, open Almsy in a browser profile that has no receipts yet and restore the file there.
+              <div style="margin-top:10px;"><button type="button" class="btn" id="btn-restore-cancel">Close</button></div>
+            </div>`
+      }
+    </div>`;
+}
+
+/**
+ * The list of gifts that already have a receipt in the register (D17 1b). They are left out of the
+ * run. The treasurer can tick a gift and, after a second question, include it: two real gifts can
+ * have the same donor, date and amount.
+ */
+function renderAlreadyReceiptedCallout({ issuedCheck, flaggedToShow, split, aggPlan, taxYear }) {
+  const notes = [];
+  if (issuedCheck.yearOnlySerials.length > 0) {
+    notes.push(
+      `${escapeHtml(listSerials(issuedCheck.yearOnlySerials))}: one receipt for a whole year whose list of gifts was not saved. Single gifts could not be compared with it, so every gift of that donor in that year is treated as already receipted.`
+    );
+  }
+  if (issuedCheck.notComparedSerials.length > 0) {
+    notes.push(
+      `Could not be compared, because the register has no donor name, gift date or amount for them: ${escapeHtml(
+        listSerials(issuedCheck.notComparedSerials)
+      )}. Check these receipts by hand.`
+    );
+  }
+  if (flaggedToShow.length === 0) {
+    return notes.length > 0
+      ? `<div class="callout" id="already-receipted-notes">${notes.map((n) => `<div>${n}</div>`).join('')}</div>`
+      : '';
+  }
+
+  const included = flaggedToShow.filter((f) => state.includeAlreadyReceipted.has(f.rowId));
+  const leftOutCount = flaggedToShow.length - included.length;
+
+  // Annual mode: a donor who already has a receipt gets a new one for the new gifts only.
+  let annualLines = '';
+  if (aggPlan.mode === 'annual') {
+    const leftOutByDonor = new Map();
+    for (const f of split.leftOut) {
+      const key = normalizeNameForCompare(f.donorFullName);
+      if (!leftOutByDonor.has(key)) leftOutByDonor.set(key, []);
+      leftOutByDonor.get(key).push(...f.serials);
+    }
+    const lines = aggPlan.receiptItems
+      .filter((item) => leftOutByDonor.has(normalizeNameForCompare(item.donorFullName)))
+      .map(
+        (item) =>
+          `<li><strong>${escapeHtml(item.donorFullName)}</strong> already has ${escapeHtml(
+            listSerials(leftOutByDonor.get(normalizeNameForCompare(item.donorFullName)))
+          )}. The new receipt covers only ${item.giftCount} gift${item.giftCount === 1 ? '' : 's'} not yet receipted: ${escapeHtml(
+            formatMoney(item.amountCents)
+          )}.</li>`
+      );
+    if (lines.length > 0) {
+      annualLines = `<div style="margin-top:10px;"><strong>New gifts of donors who already have a receipt for ${escapeHtml(
+        taxYear
+      )}:</strong><ul style="margin:6px 0 0 18px;">${lines.join('')}</ul></div>`;
+    }
+  }
+
+  return `
+    <div class="callout callout-warn" id="already-receipted">
+      <strong>${flaggedToShow.length} gift${flaggedToShow.length === 1 ? '' : 's'} in this file already ${
+        flaggedToShow.length === 1 ? 'has' : 'have'
+      } a receipt in the register.</strong>
+      ${
+        leftOutCount > 0
+          ? `${leftOutCount} ${leftOutCount === 1 ? 'is' : 'are'} left out of this run, so no donor gets a second receipt for the same gift.`
+          : ''
+      }
+      ${
+        included.length > 0
+          ? `<strong>${included.length} will get a second receipt</strong> because you confirmed ${
+              included.length === 1 ? 'it is a different gift' : 'they are different gifts'
+            }.`
+          : ''
+      }
+      A receipt marked VOID does not count.
+      <div class="table-scroll" style="margin-top:10px;">
+        <table class="data-table" id="already-receipted-table">
+          <thead>
+            <tr><th>Row</th><th>Donor</th><th>Gift date</th><th>Amount</th><th>Receipt already issued</th><th>Different gift?</th></tr>
+          </thead>
+          <tbody>
+            ${flaggedToShow
+              .map((f) => {
+                const isIncluded = state.includeAlreadyReceipted.has(f.rowId);
+                return `<tr>
+                  <td>${escapeHtml(f.rowIndex)}</td>
+                  <td><strong>${escapeHtml(f.donorFullName)}</strong></td>
+                  <td>${escapeHtml(f.isoDate)}</td>
+                  <td>${escapeHtml(formatMoney(f.amountCents))}</td>
+                  <td><code>${escapeHtml(listSerials(f.serials))}</code>${
+                    f.how === 'year' ? ' <small>(year receipt, single gifts not compared)</small>' : ''
+                  }</td>
+                  <td>${
+                    isIncluded
+                      ? '<span class="badge badge-warn">Will get a second receipt</span>'
+                      : `<label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-include-row="${escapeHtml(
+                          f.rowId
+                        )}" /> Include</label>`
+                  }</td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+        ${
+          leftOutCount > 0
+            ? '<button type="button" class="btn" id="btn-include-ticked">Include the ticked gifts…</button>'
+            : ''
+        }
+        ${
+          included.length > 0
+            ? '<button type="button" class="btn" id="btn-leave-out-all">Leave them all out again</button>'
+            : ''
+        }
+      </div>
+      <div class="hint" style="margin-top:8px;">
+        Two real gifts can have the same donor, date and amount. Only then tick the gift and include it. To replace a wrong receipt, mark the old one VOID in the register below first.
+      </div>
+      ${annualLines}
+      ${notes.map((n) => `<div class="hint" style="margin-top:8px;">${n}</div>`).join('')}
+    </div>`;
+}
+
+function wireGenerateEvents(root, { issuedCheck, split }) {
   root.querySelector('#btn-fix-profile')?.addEventListener('click', () => {
     state.step = 'profile';
     render();
@@ -1757,33 +2095,195 @@ function wireGenerateEvents(root) {
   });
 
   root.querySelector('#btn-run-generate')?.addEventListener('click', async () => {
-    try {
-      state.isGenerating = true;
-      state.generateFeedback = null;
-      renderGenerateScreen(root);
+    if (state.isGenerating || runGate.busy) return;
+    const outcome = await runGate.run(async () => {
+      try {
+        state.isGenerating = true;
+        state.generateFeedback = null;
+        renderGenerateScreen(root);
 
-      const runResult = await executeGenerationRun({
+        // The run builds every file first and writes the register last. It only comes back with
+        // files when the register was written, so a download is never offered for unsaved receipts.
+        // What this screen showed goes with the run: the run stops if the register says otherwise now.
+        const includeIds = [...state.includeAlreadyReceipted];
+        const runResult = await executeGenerationRun({
+          db,
+          rows: state.mappedRows,
+          alreadyReceipted: {
+            leaveOut: split.leftOut.map((f) => f.rowId),
+            include: includeIds,
+          },
+        });
+
+        state.lastRunResult = runResult;
+        state.lastIssuedSignature = buildRowsSignature(state.mappedRows, state.orgProfile?.aggregationMode, []);
+        state.includeAlreadyReceipted = new Set();
+        state.isGenerating = false;
+        await refreshRegisterState();
+        state.generateFeedback = {
+          type: 'success',
+          message: `Generated ${runResult.receiptCount} receipts (${runResult.assignedReceipts[0].serialNumber} to ${
+            runResult.assignedReceipts[runResult.assignedReceipts.length - 1].serialNumber
+          }) in ${(runResult.elapsedMs / 1000).toFixed(2)}s.`,
+        };
+      } catch (err) {
+        state.isGenerating = false;
+        state.generateFeedback = {
+          type: 'error',
+          // A run error (err.code) is already a whole sentence that says what was and was not saved.
+          message: err && err.code ? err.message : `Generation failed: ${err.message}`,
+        };
+        // Show the register and the next numbers as they are now (another window may have issued receipts).
+        await refreshRegisterState().catch(() => {});
+      }
+    });
+    if (!outcome.started) return;
+    renderGenerateScreen(root);
+    // After the first real run, ask the browser once to keep this site's storage (D17 1c). The files are
+    // on the screen by now: a browser may show a prompt that stays open, and nothing may wait for it.
+    if (state.generateFeedback?.type === 'success' && !state.storageAnswer) {
+      askToKeepStorageOnce({
         db,
-        rows: state.mappedRows,
-      });
+        storage: typeof navigator !== 'undefined' ? navigator.storage : undefined,
+        profile: state.orgProfile,
+      })
+        .then((answer) => {
+          if (!answer) return;
+          state.storageAnswer = answer;
+          const line = root.querySelector('#storage-answer');
+          if (line) line.textContent = storageAnswerText(answer);
+        })
+        .catch(() => {});
+    }
+  });
 
-      state.lastRunResult = runResult;
-      state.lastIssuedSignature = buildRowsSignature(state.mappedRows, state.orgProfile?.aggregationMode);
-      state.isGenerating = false;
+  root.querySelector('#btn-include-ticked')?.addEventListener('click', () => {
+    const ticked = [...root.querySelectorAll('[data-include-row]')]
+      .filter((box) => box.checked)
+      .map((box) => box.dataset.includeRow);
+    const chosen = issuedCheck.flagged.filter((f) => ticked.includes(f.rowId));
+    if (chosen.length === 0) {
+      state.generateFeedback = {
+        type: 'error',
+        message: 'Tick the gifts to include first. Nothing was changed.',
+      };
+      renderGenerateScreen(root);
+      return;
+    }
+    const lines = chosen
+      .slice(0, 12)
+      .map((f) => `• ${f.donorFullName}, ${f.isoDate}, ${formatMoney(f.amountCents)}: already has ${listSerials(f.serials)}`);
+    if (chosen.length > 12) lines.push(`• and ${chosen.length - 12} more`);
+    const ok = window.confirm(
+      `Give a SECOND receipt for ${chosen.length === 1 ? 'this gift' : `these ${chosen.length} gifts`}?\n\n${lines.join(
+        '\n'
+      )}\n\nThe register already holds a receipt with the same donor, gift date and amount. Press OK only if ${
+        chosen.length === 1 ? 'this is a different gift' : 'each of these is a different gift'
+      } from the one already receipted. Press Cancel to leave ${chosen.length === 1 ? 'it' : 'them'} out.`
+    );
+    if (!ok) return;
+    for (const f of chosen) state.includeAlreadyReceipted.add(f.rowId);
+    state.generateFeedback = null;
+    renderGenerateScreen(root);
+  });
+
+  // ---- Backup, restore and the last-serial question (D17 1c) ----
+  const backupNow = async () => {
+    try {
+      const count = await downloadBackupFile();
+      state.generateFeedback = {
+        type: 'success',
+        message: `Backup file downloaded: the profile and ${count} receipt${count === 1 ? '' : 's'}. Keep it outside this browser.`,
+      };
+    } catch (err) {
+      state.generateFeedback = { type: 'error', message: `The backup file could not be made: ${err.message}` };
+    }
+    renderGenerateScreen(root);
+  };
+  root.querySelector('#btn-dl-backup')?.addEventListener('click', backupNow);
+  root.querySelector('#btn-dl-backup-after-run')?.addEventListener('click', backupNow);
+
+  root.querySelector('#file-restore-backup')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const backup = parseBackupJson(await file.text());
+      await refreshRegisterState();
+      state.restore = { fileName: file.name, backup, replaceProfile: false };
+    } catch (err) {
+      state.restore = { fileName: file.name, error: err.message };
+    }
+    state.generateFeedback = null;
+    renderGenerateScreen(root);
+  });
+
+  root.querySelector('#chk-restore-profile')?.addEventListener('change', (e) => {
+    if (!state.restore) return;
+    state.restore.replaceProfile = e.target.checked;
+    renderGenerateScreen(root);
+  });
+
+  root.querySelector('#btn-restore-cancel')?.addEventListener('click', () => {
+    state.restore = null;
+    renderGenerateScreen(root);
+  });
+
+  root.querySelector('#btn-restore-apply')?.addEventListener('click', async () => {
+    const pending = state.restore;
+    if (!pending || pending.error || pending.applying) return;
+    if (
+      isOtherOrganization(state.orgProfile, pending.backup.orgProfile) &&
+      !window.confirm(
+        `This backup belongs to ${pending.backup.orgProfile.legalName}, and this computer is set up for ${state.orgProfile.legalName}.\n\nThe receipts in it cannot be taken out of this register again. Press OK only if both are the same organization.`
+      )
+    ) {
+      return;
+    }
+    pending.applying = true; // a second tap does nothing
+    try {
+      const done = await applyRestore({ db, backup: pending.backup, replaceProfile: pending.replaceProfile });
+      state.restore = null;
       await refreshRegisterState();
       state.generateFeedback = {
         type: 'success',
-        message: `Generated ${runResult.receiptCount} receipts (${runResult.assignedReceipts[0].serialNumber} to ${
-          runResult.assignedReceipts[runResult.assignedReceipts.length - 1].serialNumber
-        }) in ${(runResult.elapsedMs / 1000).toFixed(2)}s.`,
+        message: `Restored ${done.added} receipt${done.added === 1 ? '' : 's'} from ${pending.fileName}. ${
+          done.alreadyHere > 0 ? `${done.alreadyHere} were already here and were left as they are. ` : ''
+        }${done.profileFromFile ? 'The organization profile from the file is in use. ' : ''}The next receipt number is ${done.nextSequence}.`,
       };
     } catch (err) {
-      state.isGenerating = false;
-      state.generateFeedback = {
-        type: 'error',
-        message: `Generation failed: ${err.message}`,
-      };
+      pending.applying = false;
+      await refreshRegisterState().catch(() => {});
+      state.generateFeedback = { type: 'error', message: err.message };
     }
+    renderGenerateScreen(root);
+  });
+
+  root.querySelector('#btn-last-serial-save')?.addEventListener('click', async () => {
+    const answer = parseLastSerialAnswer(root.querySelector('#inp-last-serial')?.value, state.orgProfile);
+    if (!answer.ok) {
+      state.generateFeedback = { type: 'error', message: answer.error };
+      renderGenerateScreen(root);
+      return;
+    }
+    const profile = await answerLastSerialQuestion(db, answer.sequence);
+    await refreshRegisterState();
+    state.generateFeedback = {
+      type: 'success',
+      message: `Numbering continues at ${formatSerial(profile.receiptPrefix, profile.nextSequence, profile.sequencePadding || 5)}.`,
+    };
+    renderGenerateScreen(root);
+  });
+
+  root.querySelector('#btn-last-serial-none')?.addEventListener('click', async () => {
+    await answerLastSerialQuestion(db, null);
+    await refreshRegisterState();
+    state.generateFeedback = null;
+    renderGenerateScreen(root);
+  });
+
+  root.querySelector('#btn-leave-out-all')?.addEventListener('click', () => {
+    state.includeAlreadyReceipted = new Set();
+    state.generateFeedback = null;
     renderGenerateScreen(root);
   });
 

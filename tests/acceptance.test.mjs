@@ -63,9 +63,10 @@ test('acceptance: sample-140.csv -> 140 numbered PDFs + combined PDF + register 
 
   // Simulate mid-way browser reload: new DB instance on same backing must continue at SGT-2026-00141
   const db2 = createAlmsyDb({ backing });
+  // (A new gift: since D17 1b a gift that already has a receipt is not receipted again.)
   const runAfterReload = await executeGenerationRun({
     db: db2,
-    rows: [mappedRows[0]],
+    rows: [{ ...mappedRows[0], id: 'row-new', date: '2026-12-01', amount: '$12.00' }],
     issueDate: '2026-10-23',
     runId: 'RUN-141',
   });

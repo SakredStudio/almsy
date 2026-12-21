@@ -1,4 +1,4 @@
-const CACHE_NAME = 'almsy-desk-v14'; // v13 = 2026-11-26 SheetJS 0.18.5 -> 0.20.3 (security advisories)
+const CACHE_NAME = 'almsy-desk-v15'; // v15 = 2026-12-21 D17: build before save, register check, backup and restore (new lib/issued-check.js, lib/backup.js). v13 = 2026-11-26 SheetJS 0.18.5 -> 0.20.3 (security advisories)
 
 const APP_SHELL_ASSETS = [
   './',
@@ -28,6 +28,8 @@ const APP_SHELL_ASSETS = [
   './lib/numbering.js',
   './lib/receipt-model.js',
   './lib/generate-run.js',
+  './lib/issued-check.js',
+  './lib/backup.js',
   './lib/supported-plan.js',
   './lib/find.js',
   './pdf/layout.js',
@@ -44,7 +46,11 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(APP_SHELL_ASSETS))
+      .then((cache) =>
+        // cache: 'reload' = straight from the server. Otherwise a visitor of the last few minutes could
+        // have the old files stored under the new name, and keep them until the next release.
+        cache.addAll(APP_SHELL_ASSETS.map((url) => new Request(url, { cache: 'reload' })))
+      )
       .then(() => self.skipWaiting())
   );
 });

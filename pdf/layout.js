@@ -75,7 +75,11 @@ export async function loadAlmsyFontBytes(customFontBytes = null) {
       sansRegular: new Uint8Array(fs.readFileSync(path.join(fontsDir, 'IBMPlexSans-Regular.ttf'))),
       sansBold: new Uint8Array(fs.readFileSync(path.join(fontsDir, 'IBMPlexSans-SemiBold.ttf'))),
     };
-  })();
+  })().catch((err) => {
+    // Do not keep a failed load: the next run must be able to try again (D17 1a).
+    cachedFontBytesPromise = null;
+    throw err;
+  });
 
   return cachedFontBytesPromise;
 }

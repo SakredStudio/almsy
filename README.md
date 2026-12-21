@@ -71,10 +71,18 @@ projects/almsy/app/
    - Each register entry stores the organization name/address/registration number, signer, payment method, and consolidated-gift list captured at issue time. The "PDF" button in the register re-renders from that snapshot, so a later profile edit never changes what an issued receipt says (logo and signature images come from the current profile).
 6. **No double issue:**
    - After a run, the same row set cannot be generated again. Import a new spreadsheet to issue more, or re-print a single receipt from the register.
+   - Since 2026-12-21 (D17) every run first compares the gifts with the register (`lib/issued-check.js`): a gift whose donor name, gift date and amount match an ISSUED receipt is listed and left out, also after a reload, with a restored session or when the spreadsheet is imported again. VOID receipts do not count. The treasurer can tick such a gift and include it after a second question (two real gifts can look the same).
+   - The run builds the PDFs and the ZIP first and writes the register last (`lib/generate-run.js`), so a failed run uses no numbers.
 7. **Delivery note (CRA "Computer-generated receipts"):**
    - Printing and mailing the PDFs is fine. The CRA expects **emailed** receipts to be read-only, encrypted, and carry a secure electronic signature controlled by an authorized individual, and the charity must keep copies (the combined file-copy PDF + register CSV). Almsy v1 does not email receipts.
 
 ---
+
+8. **Backup file and restore (2026-12-21, D17):**
+   - The register lives only in the browser. "Download backup file" (after every run and above the register) writes one JSON file: `schema: "almsy.backup"`, `version: 1`, the date, the profile and every register row as it is (`lib/backup.js`).
+   - "Restore from a backup file" first shows what is on this computer and what is in the file, then only adds: it never removes or changes a register row, never lowers the next number, refuses the whole file when a serial number exists here with different details, and refuses a file from a newer version. The profile in the file is used when this computer has none; otherwise only when the box is ticked.
+   - After the first run with a profile that is not one of the two samples, the browser is asked once to keep the storage (`navigator.storage.persist()`); the answer is shown under the backup offer.
+   - A profile that was imported onto a computer with an empty register: Step 4 asks for the last serial number used before the first run.
 
 ## 4. Review Log
 
@@ -94,7 +102,7 @@ check, early fixes; founding pilot charities: first year free ("ask us"). Donor 
 (subject "Almsy Desk for organizations - Supported plan"). To switch on: paste the Stripe Payment Link
 (`https://buy.stripe.com/...`), bump `CACHE_NAME` in `sw.js`, run the tests, publish (section 7).
 The card's terms include the yearly increase: "Prices rise by 4% at each yearly renewal, rounded to the nearest dollar…"
-(year N = round(79 × 1.04^(N-1)): 79, 82, 85; `priceForYear` in `lib/supported-plan.js`).
+(each rise is 4% of what that customer pays now, rounded: 79, 82, 85, 88; `nextPrice(current)` in `lib/supported-plan.js`, used on no screen).
 
 ## 6. Release rule
 

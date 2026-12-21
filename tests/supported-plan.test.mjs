@@ -16,7 +16,8 @@ import {
   shouldShowSupportedPrompt,
   dismissSupportedPrompt,
   PROMPT_SETTING_KEY,
-  priceForYear,
+  nextPrice,
+  YEARLY_INCREASE,
   INCREASE_TERM,
 } from '../lib/supported-plan.js';
 
@@ -81,11 +82,35 @@ test('supported plan: no licence gate anywhere: nothing checks the plan to lock 
   assert.doesNotMatch(app, /isSupported|hasSupportedPlan|supportedPlanActive/);
 });
 
-test('supported plan: 4% yearly increase = round(79 × 1.04^(year-1)): 79, 82, 85', () => {
-  assert.deepEqual([1, 2, 3].map((y) => priceForYear(79, y)), [79, 82, 85]);
-  assert.equal(priceForYear(79, 4), Math.round(79 * 1.04 ** 3));
-  assert.throws(() => priceForYear(79, 0));
+test('supported plan: a rise is 4% of what the customer pays now, rounded to the dollar: 79, 82, 85, 88 (D17 1d, review C3)', () => {
+  // Each rise starts from the rounded price the customer pays today, as the term promises.
+  assert.equal(nextPrice(79), 82);
+  assert.equal(nextPrice(82), 85);
+  assert.equal(nextPrice(85), 88, 'year 4 is 88; compounding from 79 without rounding gave 89, a 4.7% rise');
+  let price = 79;
+  const years = [price];
+  for (let i = 0; i < 4; i++) years.push((price = nextPrice(price)));
+  assert.deepEqual(years, [79, 82, 85, 88, 92]);
+  for (let i = 1; i < years.length; i++) {
+    assert.ok(Math.abs(years[i] - years[i - 1] * 1.04) <= 0.5, `the rise to ${years[i]} is 4% of ${years[i - 1]} to the nearest dollar`);
+  }
+  // A year without a rise is never made up later: the customer still at 79 goes to 82, not 85.
+  assert.equal(nextPrice(79), 82);
+  for (const bad of [0, -5, NaN, Infinity, '79', null, undefined]) {
+    assert.throws(() => nextPrice(bad), /Bad price/);
+  }
   assert.ok(SUPPORTED_TERMS.includes(INCREASE_TERM));
+  assert.equal(YEARLY_INCREASE, 0.04);
+});
+
+test('supported plan: the price function is not used on any screen (D17 1d)', () => {
+  const read = (rel) => fs.readFileSync(path.join(appRoot, rel), 'utf8');
+  assert.doesNotMatch(read('app.js'), /nextPrice|priceForYear/);
+  assert.doesNotMatch(read('index.html'), /nextPrice|priceForYear/);
+  const lib = read('lib/supported-plan.js');
+  assert.equal((lib.match(/nextPrice/g) || []).length, 1, 'only its own definition');
+  assert.doesNotMatch(lib, /priceForYear/);
+  assert.doesNotMatch(renderSupportedPlanCard(), /CA\$8[0-9]|CA\$9[0-9]/, 'the card shows the price of today only');
 });
 
 test('supported plan: the after-export prompt shows until closed once, and the close is remembered locally', async () => {
