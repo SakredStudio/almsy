@@ -108,6 +108,8 @@ The card's terms include the yearly increase: "Prices rise by 4% at each yearly 
 
 `sw.js` is cache-first. Computers that already installed the app keep serving the old shell until `CACHE_NAME` in `sw.js` changes, so bump it (`almsy-desk-v3`, `-v4`, ...) in every commit that is deployed.
 
+Then run `node tests/stamp-sw.mjs` (from `app`) after the last file change. A phone saves a version only when every file matches its fingerprint in `sw.js`, so with old fingerprints no phone would take the release. A test fails when they are out of date.
+
 ## 7. Deploy (GitHub Pages, same pattern as Chanda)
 
 Live at **https://almsy.sakredstudio.ca** since 2026-10-23 (custom domain on GitHub Pages: Cloudflare CNAME `almsy` → `sakredstudio.github.io`, DNS only; HTTPS enforced; sakredstudio.github.io/almsy redirects there). The public repo `SakredStudio/almsy` mirrors this folder (the monorepo stays the source of truth). From the sakred-os root, on master:
