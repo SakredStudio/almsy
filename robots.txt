@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://almsy.sakredstudio.ca/sitemap.xml
